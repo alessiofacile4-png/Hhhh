@@ -1,0 +1,442 @@
+const CFG = {
+  SOURCE_FOLDER_NAME: '000_IN ARRIVO',
+  OUTPUT_FOLDER_NAME: '001_SPLITTATI',
+  DEBUG: true,
+  DELETE_TEMP_DOC: true,
+  MAX_CREATE_ATTEMPTS: 3,
+  TEMP_DOC_PREFIX: '_TMP_TS_DOC_'
+};
+
+const MESI = [
+  'GENNAIO',
+  'FEBBRAIO',
+  'MARZO',
+  'APRILE',
+  'MAGGIO',
+  'GIUGNO',
+  'LUGLIO',
+  'AGOSTO',
+  'SETTEMBRE',
+  'OTTOBRE',
+  'NOVEMBRE',
+  'DICEMBRE'
+];
+
+/**
+ * FUNZIONE PRINCIPALE
+ */
+async function splitERinominaCedoliniTeamSystem() {
+  const sourceFolder = getFolderByName_(CFG.SOURCE_FOLDER_NAME);
+  const outputFolder = getOrCreateFolderByName_(CFG.OUTPUT_FOLDER_NAME);
+  const files = sourceFolder.getFiles();
+
+  let totalPdf = 0;
+  let totalPagesOk = 0;
+  let totalFailures = 0;
+
+  while (files.hasNext()) {
+    const file = files.next();
+    if (file.getMimeType() !== MimeType.PDF) {
+      continue;
+    }
+
+    totalPdf++;
+
+    try {
+      const pageBlobs = await splitPdfToPageBlobs_(file);
+      logMini_(file.getName(), 'INFO', `Pagine trovate: ${pageBlobs.length}`);
+
+      for (let i = 0; i < pageBlobs.length; i++) {
+        const pageNumber = i + 1;
+        const originalPageBlob = pageBlobs[i];
+
+        try {
+          const pageBlob = originalPageBlob.setName(
+            buildTempPageName_(file.getName(), pageNumber)
+          );
+
+          const parsed = await estraiDatiCedolinoDaBlobPdf_(pageBlob);
+
+          if (!parsed.companyCode || !parsed.month || !parsed.year || !parsed.employeeName) {
+            totalFailures++;
+            logMini_(
+              `${file.getName()} | pag.${pageNumber}`,
+              'KO',
+              parsed.debugReason || 'Dati non trovati'
+            );
+            continue;
+          }
+
+          const safeEmployeeName = sanitizeFileNamePart_(parsed.employeeName);
+          const finalName = `${parsed.companyCode}_CED_${parsed.month}_${parsed.year}_${safeEmployeeName}.pdf`;
+
+          outputFolder.createFile(pageBlob.setName(finalName));
+          totalPagesOk++;
+
+          logMini_(`${file.getName()} | pag.${pageNumber}`, 'OK', finalName);
+
+        } catch (e) {
+          totalFailures++;
+          logMini_(
+            `${file.getName()} | pag.${pageNumber}`,
+            'ERRORE',
+            e && e.message ? e.message : String(e)
+          );
+        }
+      }
+
+    } catch (e) {
+      totalFailures++;
+      logMini_(file.getName(), 'ERRORE', e && e.message ? e.message : String(e));
+    }
+  }
+
+  Logger.log(
+    `FINE | PDF letti: ${totalPdf} | PDF pagina creati OK: ${totalPagesOk} | Falliti: ${totalFailures}`
+  );
+}
+
+/**
+ * SPLIT PDF IN PAGINE
+ */
+async function splitPdfToPageBlobs_(file) {
+  const blob = file.getBlob();
+  const blobs = await PDFApp.setPDFBlob(blob).splitPDF();
+
+  if (!blobs || !blobs.length) {
+    throw new Error('splitPDF non ha restituito pagine');
+  }
+
+  return blobs;
+}
+
+/**
+ * ESTRAZIONE DATI DA BLOB PDF DI UNA SINGOLA PAGINA
+ */
+async function estraiDatiCedolinoDaBlobPdf_(pdfBlob) {
+  let tempDocId = null;
+
+  try {
+    const conv = createGoogleDocFromPdfBlobAndReadText_(pdfBlob);
+    tempDocId = conv.tempDocId;
+
+    const rawText = conv.rawText || '';
+    const text = normalizeText_(rawText);
+
+    if (!text) {
+      return buildParsedResult_(null, null, null, null, 'Testo vuoto dopo conversione');
+    }
+
+    const companyCode = extractCompanyCode_(text);
+    const monthYear = extractMonthYear_(text);
+    const employeeName = extractEmployeeName_(text);
+
+    if (CFG.DEBUG) {
+      logDebugSintetico_(pdfBlob.getName(), text, companyCode, monthYear, employeeName);
+    }
+
+    return buildParsedResult_(
+      companyCode,
+      monthYear ? monthYear.month : null,
+      monthYear ? monthYear.year : null,
+      employeeName,
+      buildDebugReason_(companyCode, monthYear, employeeName)
+    );
+
+  } finally {
+    if (tempDocId && CFG.DELETE_TEMP_DOC) {
+      try {
+        DriveApp.getFileById(tempDocId).setTrashed(true);
+      } catch (e) {
+        Logger.log(`WARN | Impossibile cestinare il doc temporaneo ${tempDocId}`);
+      }
+    }
+  }
+}
+
+/**
+ * CREA GOOGLE DOC TEMPORANEO PARTENDO DA UN BLOB PDF
+ */
+function createGoogleDocFromPdfBlobAndReadText_(pdfBlob) {
+  const resource = {
+    name: CFG.TEMP_DOC_PREFIX + pdfBlob.getName(),
+    mimeType: MimeType.GOOGLE_DOCS
+  };
+
+  const created = createGoogleDocFromPdfWithRetry_(resource, pdfBlob, CFG.MAX_CREATE_ATTEMPTS);
+
+  Utilities.sleep(1200);
+
+  const tempDocId = created.id;
+  const rawText = DocumentApp.openById(tempDocId).getBody().getText();
+
+  return {
+    tempDocId,
+    rawText
+  };
+}
+
+/**
+ * RETRY SU DRIVE.FILES.CREATE
+ */
+function createGoogleDocFromPdfWithRetry_(resource, pdfBlob, maxAttempts) {
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return Drive.Files.create(resource, pdfBlob, {
+        supportsAllDrives: true
+      });
+    } catch (e) {
+      lastError = e;
+      const msg = e && e.message ? e.message : String(e);
+      Logger.log(`WARN | Tentativo ${attempt}/${maxAttempts} Drive.Files.create fallito | ${msg}`);
+
+      if (attempt < maxAttempts) {
+        Utilities.sleep(attempt * 2000);
+      }
+    }
+  }
+
+  throw new Error(`Conversione PDF->Google Docs fallita dopo ${maxAttempts} tentativi: ${lastError}`);
+}
+
+/**
+ * CODICE AZIENDA
+ */
+function extractCompanyCode_(text) {
+  let m;
+
+  m = text.match(/\b(\d{1,4})\s+COD\.\s*FIL\.\s*\d+\b/);
+  if (m) {
+    return stripLeadingZeros_(m[1]);
+  }
+
+  const idxAzi = text.indexOf('COD. AZI');
+  const idxFil = text.indexOf('COD. FIL.');
+
+  if (idxAzi !== -1 && idxFil !== -1 && idxFil > idxAzi) {
+    const windowText = text.substring(idxAzi, idxFil + 25);
+    const nums = windowText.match(/\b\d{1,4}\b/g);
+
+    if (nums && nums.length) {
+      for (let i = 0; i < nums.length; i++) {
+        if (isPlausibleCompanyCode_(nums[i])) {
+          return stripLeadingZeros_(nums[i]);
+        }
+      }
+    }
+  }
+
+  m = text.match(new RegExp(`\\b(${MESI.join('|')})\\s+(20\\d{2})\\s+(\\d{1,4})\\s+\\d+\\b`));
+  if (m) {
+    return stripLeadingZeros_(m[3]);
+  }
+
+  return null;
+}
+
+/**
+ * MESE E ANNO
+ */
+function extractMonthYear_(text) {
+  let m;
+
+  m = text.match(new RegExp(`\\b(${MESI.join('|')})\\s+(20\\d{2})\\b`));
+  if (m) {
+    return {
+      month: m[1],
+      year: m[2]
+    };
+  }
+
+  return null;
+}
+
+/**
+ * COGNOME NOME
+ *
+ * Per i PDF già splittati, la forma più robusta è:
+ * MESE ANNO CODICEAZIENDA CODFIL MATRINPS POSINAIL ... [eventuale numeretto] COGNOME NOME DATA
+ *
+ * Esempi reali:
+ * GENNAIO 2026 138 1 ... 1 MANAGO' GIUSEPPINA 13/06/12
+ * GENNAIO 2026 138 2 ... 9 BELLONI MICHELE 22/03/22
+ * GENNAIO 2026 138 2 ... 12 BELLONI MARIA LETIZIA 13/07/23
+ */
+function extractEmployeeName_(text) {
+  let m;
+
+  // Pattern principale su pagina singola già splittata
+  m = text.match(
+    new RegExp(
+      `\\b(?:${MESI.join('|')})\\s+20\\d{2}\\s+\\d{1,4}\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(?:\\d+\\s+)?([A-Z'\\-]+(?:\\s+[A-Z'\\-]+){1,4})\\s+\\d{2}\\/\\d{2}\\/\\d{2,4}\\b`
+    )
+  );
+  if (m) {
+    const cleaned = cleanEmployeeNameCandidate_(m[1]);
+    if (cleaned) return cleaned;
+  }
+
+  // Fallback: DATA ASS. CONV. ... QUAL.
+  m = text.match(/DATA\s+ASS\.\s+CONV\.\s+(.{3,120}?)\s+QUAL\./);
+  if (m) {
+    const cleaned = cleanEmployeeNameCandidate_(m[1]);
+    if (cleaned) return cleaned;
+  }
+
+  // Fallback: tra DATA ASS. CONV. e COMUNE DI RESIDENZA
+  m = text.match(/DATA\s+ASS\.\s+CONV\.\s+(.{3,160}?)\s+COMUNE\s+DI\s+RESIDENZA/);
+  if (m) {
+    const cleaned = cleanEmployeeNameCandidate_(m[1]);
+    if (cleaned) return cleaned;
+  }
+
+  return null;
+}
+
+function cleanEmployeeNameCandidate_(value) {
+  if (!value) return null;
+
+  let s = value;
+
+  s = s.replace(/^\s*\d+\s+/, '');
+  s = s.replace(/\s+[A-Z0-9]{10,}.*$/, '');
+  s = s.replace(/[^A-Z' \-]/g, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+
+  if (!s) return null;
+
+  const parts = s.split(' ');
+  if (parts.length < 2 || parts.length > 5) {
+    return null;
+  }
+
+  const blacklist = [
+    'QUAL',
+    'CODICE',
+    'FISCALE',
+    'COMUNE',
+    'RESIDENZA',
+    'CENTRO',
+    'COSTO',
+    'DATA',
+    'ASS',
+    'CONV'
+  ];
+
+  if (parts.some(p => blacklist.includes(p))) {
+    return null;
+  }
+
+  return parts.join(' ');
+}
+
+/**
+ * NORMALIZZAZIONE TESTO
+ */
+function normalizeText_(text) {
+  let t = text || '';
+
+  t = t.toUpperCase();
+
+  t = t
+    .replace(/[ÀÁÂÃÄÅ]/g, 'A')
+    .replace(/[ÈÉÊË]/g, 'E')
+    .replace(/[ÌÍÎÏ]/g, 'I')
+    .replace(/[ÒÓÔÕÖ]/g, 'O')
+    .replace(/[ÙÚÛÜ]/g, 'U');
+
+  t = t.replace(/[\r\n\t]+/g, ' ');
+  t = t.replace(/[,;:]+/g, ' ');
+  t = t.replace(/\s+/g, ' ').trim();
+
+  return t;
+}
+
+/**
+ * UTILITY
+ */
+function buildParsedResult_(companyCode, month, year, employeeName, debugReason) {
+  return {
+    companyCode,
+    month,
+    year,
+    employeeName,
+    debugReason
+  };
+}
+
+function buildDebugReason_(companyCode, monthYear, employeeName) {
+  const issues = [];
+  if (!companyCode) issues.push('codice azienda non trovato');
+  if (!monthYear) issues.push('mese/anno non trovati');
+  if (!employeeName) issues.push('nome dipendente non trovato');
+  return issues.join(' | ');
+}
+
+function getFolderByName_(name) {
+  const it = DriveApp.getFoldersByName(name);
+  if (!it.hasNext()) {
+    throw new Error(`Cartella non trovata: ${name}`);
+  }
+  return it.next();
+}
+
+function getOrCreateFolderByName_(name) {
+  const it = DriveApp.getFoldersByName(name);
+  if (it.hasNext()) {
+    return it.next();
+  }
+  return DriveApp.createFolder(name);
+}
+
+function isPlausibleCompanyCode_(value) {
+  const s = String(value || '');
+  if (!/^\d{1,4}$/.test(s)) return false;
+
+  const n = parseInt(s, 10);
+  if (n <= 0) return false;
+  if (n > 9999) return false;
+
+  return true;
+}
+
+function stripLeadingZeros_(s) {
+  return String(parseInt(String(s), 10));
+}
+
+function sanitizeFileNamePart_(value) {
+  return String(value || '')
+    .replace(/[\\\/:*?"<>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildTempPageName_(originalPdfName, pageNumber) {
+  const base = String(originalPdfName).replace(/\.pdf$/i, '');
+  return `${base}_P${pageNumber}.pdf`;
+}
+
+function logMini_(fileName, status, msg) {
+  Logger.log(`${status} | ${fileName} | ${msg}`);
+}
+
+function logDebugSintetico_(fileName, text, companyCode, monthYear, employeeName) {
+  const snippet = text.substring(0, 350);
+
+  const monthYearMatch = text.match(new RegExp(`\\b(${MESI.join('|')})\\s+(20\\d{2})\\b`));
+  const foundMonthYear = monthYearMatch ? `${monthYearMatch[1]} ${monthYearMatch[2]}` : 'N/D';
+
+  const codFilMatch = text.match(/\b\d{1,4}\s+COD\.\s*FIL\.\s*\d+\b/);
+  const foundCodAziNearFil = codFilMatch ? codFilMatch[0] : 'N/D';
+
+  Logger.log(`DEBUG | ${fileName}`);
+  Logger.log(`  snippet: ${snippet}`);
+  Logger.log(`  mese/anno visto: ${foundMonthYear}`);
+  Logger.log(`  cod vicino COD.FIL: ${foundCodAziNearFil}`);
+  Logger.log(`  estratto codice: ${companyCode || 'N/D'}`);
+  Logger.log(`  estratto mese: ${monthYear ? monthYear.month : 'N/D'}`);
+  Logger.log(`  estratto anno: ${monthYear ? monthYear.year : 'N/D'}`);
+  Logger.log(`  estratto dipendente: ${employeeName || 'N/D'}`);
+}
